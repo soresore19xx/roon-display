@@ -8,6 +8,8 @@ let kZoneIdKey      = "roonDisplayZoneId"
 let kDisplayKeyKey  = "roonDisplayKey"
 let kDefaultTimeout: TimeInterval = 300.0
 let kRetryInterval: TimeInterval = 5.0
+let kLoadTimeout: TimeInterval = 10.0
+let kMaxLogoReloads = 15
 
 // MARK: - WKScriptMessageHandler proxy (retain cycle 防止)
 
@@ -97,6 +99,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScri
     private var activityTimer: Timer?
     private var retryTimer: Timer?
     private var waitingView: NSView?
+    private var logoReloads = 0
 
     private var idleTimeout: TimeInterval {
         let v = UserDefaults.standard.double(forKey: kTimeoutKey)
@@ -115,6 +118,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScri
         } else if message.name == "roonSocketFailed" {
             print("[ws] connection refused before open")
             scheduleReload()
+        } else if message.name == "roonLogo", let state = message.body as? String {
+            handleLogo(state)
+        }
+    }
+
+    // Roon Server は起動直後に「曲なし」と答え、後から一時停止中の曲を読み込んでも知らせてこない。
+    // つなぎ直すと曲が返るので、ロゴのままなら読み直す。本当に曲が無い時のために回数を限る
+    private func handleLogo(_ state: String) {
+        if state == "shown" {
+            logoReloads = 0
+        } else if logoReloads < kMaxLogoReloads {
+            logoReloads += 1
+            print("[logo] still on the logo, reload \(logoReloads)/\(kMaxLogoReloads)")
+            webView.reload()
         }
     }
 
@@ -146,6 +163,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScri
     }
 
     private func scheduleReload() {
+        logoReloads = 0
         showWaiting()
         retryTimer?.invalidate()
         retryTimer = Timer.scheduledTimer(withTimeInterval: kRetryInterval, repeats: false) { [weak self] _ in
@@ -214,11 +232,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScri
 
         let config = WKWebViewConfiguration()
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
+        // ほかの窓に隠れてもページを止めさせない (止まると Roon Server に応答なしとして切断される)
+        if #available(macOS 14.0, *) { config.preferences.inactiveSchedulingPolicy = .none }
         installUserScripts(on: config.userContentController)
         config.userContentController.add(WeakScriptMessageHandler(self), name: "roonActivity")
         config.userContentController.add(WeakScriptMessageHandler(self), name: "roonZoneId")
         config.userContentController.add(WeakScriptMessageHandler(self), name: "roonDisplayKey")
         config.userContentController.add(WeakScriptMessageHandler(self), name: "roonSocketFailed")
+        config.userContentController.add(WeakScriptMessageHandler(self), name: "roonLogo")
 
         webView = WKWebView(frame: window.contentView!.bounds, configuration: config)
         webView.navigationDelegate = self
@@ -279,6 +300,42 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScri
             // "display zone callback" はゾーンが変わった時しか出ないので、読み込み後にも ID を控える
             if (window === window.top) { setTimeout(saveDisplayKey, 3000); }
 
+            // 窓が隠れている間 (ロック中を含む) は CSS のフェードが進まず、曲に切り替わってもロゴが残る。
+            // 隠れている間だけフェードを切る。document.hidden は上で上書きしているので元の値を読む
+            if (window === window.top) {
+                var style = document.createElement('style');
+                style.textContent = 'html.rd-covered * { transition: none !important; }';
+                document.documentElement.appendChild(style);
+                var nativeHidden = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden');
+                var updateCovered = function() {
+                    document.documentElement.classList.toggle('rd-covered', !!nativeHidden.get.call(document));
+                };
+                if (nativeHidden) {
+                    updateCovered();
+                    document.addEventListener('visibilitychange', updateCovered);
+                }
+            }
+
+            // つながっているのに曲の画面が 20 秒出なければアプリに知らせる
+            var liveSocket = null;
+            var logoSince = 0;
+            function checkLogo() {
+                var ui = document.getElementById('uiParent');
+                if (!ui || !liveSocket || liveSocket.readyState !== 1) { logoSince = 0; return; }
+                var state = null;
+                // 隠れている間はフェードが進まず計算後の値は 0 のままなので、ページが指定した値を見る
+                if (parseFloat(ui.style.opacity) >= 0.5) {
+                    if (logoSince !== -1) { logoSince = -1; state = 'shown'; }
+                } else if (logoSince <= 0) {
+                    logoSince = Date.now();
+                } else if (Date.now() - logoSince >= 20000) {
+                    logoSince = Date.now();
+                    state = 'logo';
+                }
+                if (state) { try { window.webkit.messageHandlers.roonLogo.postMessage(state); } catch(e) {} }
+            }
+            if (window === window.top) { setInterval(checkLogo, 2000); }
+
             function ping() {
                 try { window.webkit.messageHandlers.roonActivity.postMessage('ping'); } catch(e) {}
             }
@@ -322,7 +379,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScri
                 // Roon Server は起動直後、ページは返すが WebSocket を断る。Roon のページは一度も
                 // 開けずに閉じた時は例外で止まり再接続しないので、アプリ側でページごと読み直す
                 var opened = false;
-                ws.addEventListener('open', function() { opened = true; });
+                ws.addEventListener('open', function() { opened = true; liveSocket = ws; });
                 ws.addEventListener('close', function() {
                     if (!opened) {
                         try { window.webkit.messageHandlers.roonSocketFailed.postMessage('closed'); } catch(e) {}
@@ -422,7 +479,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScri
         retryTimer = nil
         let str = UserDefaults.standard.string(forKey: kURLKey) ?? kDefaultURL
         guard let url = URL(string: str) else { return }
-        webView.load(URLRequest(url: url))
+        // 既定の 60 秒だと、Roon Server の起動前に始めた読み込みが長く居座って再試行が遅れる
+        webView.load(URLRequest(url: url, timeoutInterval: kLoadTimeout))
     }
 
     @objc func openPreferences() {

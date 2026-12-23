@@ -15,6 +15,8 @@ A minimal macOS wrapper for Roon's web display — no frills, just the display a
 - Reload (`⌘R`)
 - Automatic retry every 5 s when the page fails to load or its WebSocket is refused (e.g. the app starts before Roon Server is fully up); a black "connecting" screen is shown until it loads
 - Restores the display's identity and zone if the page's stored data is lost, so it does not stay on the Roon logo
+- Reloads (up to 15 times, every 20 s or so) while connected but still on the Roon logo — after a restart Roon Server may not announce a paused track that it loads late
+- Stays connected while covered by other windows or a locked screen (macOS 14+); fades are skipped while covered so the track, not the logo, is there when it is uncovered
 
 ## Requirements
 
