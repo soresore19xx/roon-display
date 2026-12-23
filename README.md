@@ -13,7 +13,7 @@ A minimal macOS wrapper for Roon's web display — no frills, just the display a
   - Zone ID persisted across restarts — filtering works immediately even if the zone is already paused
 - Full-screen support (`F` key)
 - Reload (`⌘R`)
-- Automatic retry every 5 s when the page fails to load (e.g. the app starts before Roon Server is up); a black "connecting" screen is shown until it loads
+- Automatic retry every 5 s when the page fails to load or its WebSocket is refused (e.g. the app starts before Roon Server is fully up); a black "connecting" screen is shown until it loads
 - Restores the display's identity and zone if the page's stored data is lost, so it does not stay on the Roon logo
 
 ## Requirements

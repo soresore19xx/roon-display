@@ -30,9 +30,9 @@ cat > "${APP}/Contents/Info.plist" << 'PLIST'
     <key>CFBundleDisplayName</key>
     <string>Roon Display</string>
     <key>CFBundleVersion</key>
-    <string>1.1.0</string>
+    <string>1.1.1</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.1.0</string>
+    <string>1.1.1</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSPrincipalClass</key>

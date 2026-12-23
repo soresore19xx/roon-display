@@ -112,6 +112,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScri
             saveIdentity(zid, forKey: kZoneIdKey)
         } else if message.name == "roonDisplayKey", let key = message.body as? String {
             saveIdentity(key, forKey: kDisplayKeyKey)
+        } else if message.name == "roonSocketFailed" {
+            print("[ws] connection refused before open")
+            scheduleReload()
         }
     }
 
@@ -139,6 +142,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScri
     private func scheduleRetry(after error: Error) {
         let e = error as NSError
         if e.domain == NSURLErrorDomain && e.code == NSURLErrorCancelled { return }
+        scheduleReload()
+    }
+
+    private func scheduleReload() {
         showWaiting()
         retryTimer?.invalidate()
         retryTimer = Timer.scheduledTimer(withTimeInterval: kRetryInterval, repeats: false) { [weak self] _ in
@@ -147,7 +154,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScri
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        hideWaiting()
+        // 読み直し待ち (WebSocket が先に断られた時) なら待機画面を残す
+        if retryTimer == nil { hideWaiting() }
         resetActivityTimer()
     }
 
@@ -210,6 +218,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScri
         config.userContentController.add(WeakScriptMessageHandler(self), name: "roonActivity")
         config.userContentController.add(WeakScriptMessageHandler(self), name: "roonZoneId")
         config.userContentController.add(WeakScriptMessageHandler(self), name: "roonDisplayKey")
+        config.userContentController.add(WeakScriptMessageHandler(self), name: "roonSocketFailed")
 
         webView = WKWebView(frame: window.contentView!.bounds, configuration: config)
         webView.navigationDelegate = self
@@ -310,6 +319,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScri
             function PatchedWS(url, protocols) {
                 const ws = protocols !== undefined ? new _WS(url, protocols) : new _WS(url);
                 ws.addEventListener('message', function(e) { handleData(e.data); });
+                // Roon Server は起動直後、ページは返すが WebSocket を断る。Roon のページは一度も
+                // 開けずに閉じた時は例外で止まり再接続しないので、アプリ側でページごと読み直す
+                var opened = false;
+                ws.addEventListener('open', function() { opened = true; });
+                ws.addEventListener('close', function() {
+                    if (!opened) {
+                        try { window.webkit.messageHandlers.roonSocketFailed.postMessage('closed'); } catch(e) {}
+                    }
+                });
                 return ws;
             }
             PatchedWS.prototype = _WS.prototype;
