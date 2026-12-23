@@ -13,6 +13,8 @@ A minimal macOS wrapper for Roon's web display — no frills, just the display a
   - Zone ID persisted across restarts — filtering works immediately even if the zone is already paused
 - Full-screen support (`F` key)
 - Reload (`⌘R`)
+- Automatic retry every 5 s when the page fails to load (e.g. the app starts before Roon Server is up); a black "connecting" screen is shown until it loads
+- Restores the display's identity and zone if the page's stored data is lost, so it does not stay on the Roon logo
 
 ## Requirements
 
@@ -65,6 +67,8 @@ The injected `monitorJS` script runs at `atDocumentStart` and:
 3. On each `zones_seek_changed` message, pings Swift (`roonActivity`) only if the message contains the stored zone ID
 
 **Zone ID**: Restored from `UserDefaults` at launch, so multi-zone filtering is active immediately even when the zone is already paused. On the very first launch (no stored ID), all seek events are treated as activity until the first `display zone callback` is received.
+
+**Display identity**: Roon's page keeps its display ID (`zone_key`) and zone (`active_zone`) in `localStorage`. If they are lost, Roon registers a new display with no zone and the page stays on the logo. The app keeps a copy in `UserDefaults` and restores it before the page loads. When the display ID is unchanged nothing is restored, so clearing the zone in Roon is respected.
 
 **WKWebView compatibility**: Two scripts are injected at document start:
 - `visibilityState` / `hidden` overrides — WKWebView may report `hidden`, causing Roon's JS to skip WebSocket initialization

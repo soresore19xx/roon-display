@@ -5,7 +5,9 @@ let kDefaultURL     = "http://192.168.1.100:9330/display/"
 let kURLKey         = "roonDisplayURL"
 let kTimeoutKey     = "roonIdleTimeout"
 let kZoneIdKey      = "roonDisplayZoneId"
+let kDisplayKeyKey  = "roonDisplayKey"
 let kDefaultTimeout: TimeInterval = 300.0
+let kRetryInterval: TimeInterval = 5.0
 
 // MARK: - WKScriptMessageHandler proxy (retain cycle 防止)
 
@@ -93,6 +95,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScri
 
     private var overlayView: NSView?
     private var activityTimer: Timer?
+    private var retryTimer: Timer?
+    private var waitingView: NSView?
 
     private var idleTimeout: TimeInterval {
         let v = UserDefaults.standard.double(forKey: kTimeoutKey)
@@ -105,17 +109,45 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScri
         if message.name == "roonActivity" {
             DispatchQueue.main.async { self.resetActivityTimer() }
         } else if message.name == "roonZoneId", let zid = message.body as? String {
-            UserDefaults.standard.set(zid, forKey: kZoneIdKey)
+            saveIdentity(zid, forKey: kZoneIdKey)
+        } else if message.name == "roonDisplayKey", let key = message.body as? String {
+            saveIdentity(key, forKey: kDisplayKeyKey)
         }
+    }
+
+    // 保存した値は次の読み込み (⌘R を含む) で注入スクリプトに埋め込むので、16 進とハイフンだけに限る
+    private func saveIdentity(_ value: String, forKey key: String) {
+        guard value.range(of: "^[0-9a-f-]+$", options: .regularExpression) != nil,
+              UserDefaults.standard.string(forKey: key) != value else { return }
+        UserDefaults.standard.set(value, forKey: key)
+        installUserScripts(on: webView.configuration.userContentController)
     }
 
     // MARK: WKNavigationDelegate
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         print("[nav] didFailProvisional: \(error)")
+        scheduleRetry(after: error)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        print("[nav] didFail: \(error)")
+        scheduleRetry(after: error)
+    }
+
+    // Roon Server が後から起動する場合 (同時に再起動した時など) に備え、読み込めるまで再試行する
+    private func scheduleRetry(after error: Error) {
+        let e = error as NSError
+        if e.domain == NSURLErrorDomain && e.code == NSURLErrorCancelled { return }
+        showWaiting()
+        retryTimer?.invalidate()
+        retryTimer = Timer.scheduledTimer(withTimeInterval: kRetryInterval, repeats: false) { [weak self] _ in
+            self?.loadCurrentURL()
+        }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        hideWaiting()
         resetActivityTimer()
     }
 
@@ -174,7 +206,32 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScri
 
         let config = WKWebViewConfiguration()
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
+        installUserScripts(on: config.userContentController)
+        config.userContentController.add(WeakScriptMessageHandler(self), name: "roonActivity")
+        config.userContentController.add(WeakScriptMessageHandler(self), name: "roonZoneId")
+        config.userContentController.add(WeakScriptMessageHandler(self), name: "roonDisplayKey")
 
+        webView = WKWebView(frame: window.contentView!.bounds, configuration: config)
+        webView.navigationDelegate = self
+        let hostname: String = {
+            let p = Process(); p.launchPath = "/bin/hostname"; p.arguments = ["-s"]
+            let pipe = Pipe(); p.standardOutput = pipe
+            try? p.run(); p.waitUntilExit()
+            let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return out.isEmpty ? (Host.current().localizedName ?? "unknown") : out
+        }()
+        webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 RoonDisplay/\(hostname)"
+        if #available(macOS 13.3, *) { webView.isInspectable = true }
+        webView.autoresizingMask = [.width, .height]
+        window.contentView?.addSubview(webView)
+        showWaiting()
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    // MARK: Injected Scripts
+
+    private func installUserScripts(on controller: WKUserContentController) {
         // visibilityState override: WKWebView may report 'hidden' causing Roon JS to skip WebSocket init
         let visibilityJS = """
         Object.defineProperty(document, 'visibilityState', { get: function(){ return 'visible'; } });
@@ -183,10 +240,35 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScri
 
         // console.log傍受で"display zone callback: <zone_id>"からdisplayZoneId確定
         let savedZoneId = UserDefaults.standard.string(forKey: kZoneIdKey) ?? ""
+        let savedDisplayKey = UserDefaults.standard.string(forKey: kDisplayKeyKey) ?? ""
         let monitorJS = """
         (function() {
             const _WS = window.WebSocket;
             var displayZoneId = '\(savedZoneId)' || null;
+            var savedDisplayKey = '\(savedDisplayKey)' || null;
+
+            // Roon のページは画面の ID (zone_key) とゾーン (active_zone) を localStorage に持つ。
+            // これが消えると新しい画面として登録され、ゾーン未設定でロゴのまま止まるので、控えから戻す。
+            // ID が控えと同じなら触らない (Roon 側でゾーンを外した操作を尊重する)
+            if (window === window.top) {
+                try {
+                    var key = localStorage.getItem('zone_key');
+                    if (!key || key !== savedDisplayKey) {
+                        if (!key && savedDisplayKey) { localStorage.setItem('zone_key', savedDisplayKey); }
+                        if (!localStorage.getItem('active_zone') && displayZoneId) {
+                            localStorage.setItem('active_zone', displayZoneId);
+                        }
+                    }
+                } catch(e) {}
+            }
+            function saveDisplayKey() {
+                try {
+                    var key = localStorage.getItem('zone_key');
+                    if (key) { window.webkit.messageHandlers.roonDisplayKey.postMessage(key); }
+                } catch(e) {}
+            }
+            // "display zone callback" はゾーンが変わった時しか出ないので、読み込み後にも ID を控える
+            if (window === window.top) { setTimeout(saveDisplayKey, 3000); }
 
             function ping() {
                 try { window.webkit.messageHandlers.roonActivity.postMessage('ping'); } catch(e) {}
@@ -205,6 +287,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScri
                 var msg = Array.prototype.slice.call(arguments).join(' ');
                 var m = msg.match(/display zone callback:\\s*([0-9a-f]+)/);
                 if (m) { saveZoneId(m[1]); }
+                if (msg.indexOf('display zone callback:') === 0) { saveDisplayKey(); }
             };
 
             function handleText(text) {
@@ -238,28 +321,40 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScri
         })();
         """
 
-        config.userContentController.addUserScript(
+        controller.removeAllUserScripts()
+        controller.addUserScript(
             WKUserScript(source: visibilityJS, injectionTime: .atDocumentStart, forMainFrameOnly: false))
-        config.userContentController.addUserScript(
+        controller.addUserScript(
             WKUserScript(source: monitorJS, injectionTime: .atDocumentStart, forMainFrameOnly: false))
-        config.userContentController.add(WeakScriptMessageHandler(self), name: "roonActivity")
-        config.userContentController.add(WeakScriptMessageHandler(self), name: "roonZoneId")
+    }
 
-        webView = WKWebView(frame: window.contentView!.bounds, configuration: config)
-        webView.navigationDelegate = self
-        let hostname: String = {
-            let p = Process(); p.launchPath = "/bin/hostname"; p.arguments = ["-s"]
-            let pipe = Pipe(); p.standardOutput = pipe
-            try? p.run(); p.waitUntilExit()
-            let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return out.isEmpty ? (Host.current().localizedName ?? "unknown") : out
-        }()
-        webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 RoonDisplay/\(hostname)"
-        if #available(macOS 13.3, *) { webView.isInspectable = true }
-        webView.autoresizingMask = [.width, .height]
-        window.contentView?.addSubview(webView)
-        window.makeKeyAndOrderFront(nil)
+    // MARK: Waiting View (読み込めるまで白い画面の代わりに出す)
+
+    private func showWaiting() {
+        guard waitingView == nil, let contentView = window?.contentView else { return }
+
+        let view = NSView(frame: contentView.bounds)
+        view.wantsLayer = true
+        view.layer?.backgroundColor = NSColor.black.cgColor
+        view.autoresizingMask = [.width, .height]
+
+        let label = NSTextField(labelWithString: "Roon Server に接続中...")
+        label.font = NSFont.systemFont(ofSize: 20)
+        label.textColor = .gray
+        label.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            label.centerYAnchor.constraint(equalTo: view.centerYAnchor)
+        ])
+
+        contentView.addSubview(view, positioned: .above, relativeTo: webView)
+        waitingView = view
+    }
+
+    private func hideWaiting() {
+        waitingView?.removeFromSuperview()
+        waitingView = nil
     }
 
     // MARK: Activity Timer & Overlay
@@ -305,6 +400,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScri
     // MARK: Actions
 
     func loadCurrentURL() {
+        retryTimer?.invalidate()
+        retryTimer = nil
         let str = UserDefaults.standard.string(forKey: kURLKey) ?? kDefaultURL
         guard let url = URL(string: str) else { return }
         webView.load(URLRequest(url: url))
@@ -318,7 +415,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScri
     }
 
     @objc func reloadPage() {
-        webView.reload()
+        // 初回読み込みに失敗した後は webView.url が nil で reload() が効かないため、設定の URL から読み直す
+        if webView.url == nil {
+            loadCurrentURL()
+        } else {
+            webView.reload()
+        }
     }
 }
 
