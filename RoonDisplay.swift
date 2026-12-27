@@ -1,15 +1,24 @@
 import Cocoa
 import WebKit
+import os.log
 
 let kDefaultURL     = "http://192.168.1.100:9330/display/"
 let kURLKey         = "roonDisplayURL"
 let kTimeoutKey     = "roonIdleTimeout"
 let kZoneIdKey      = "roonDisplayZoneId"
 let kDisplayKeyKey  = "roonDisplayKey"
+let kKeepZoneKey    = "roonKeepZone"
+let kDebugSnapshotKey = "roonDebugSnapshot"
+let kLog = OSLog(subsystem: "com.hogehoge.roon-display", category: "app")
 let kDefaultTimeout: TimeInterval = 300.0
 let kRetryInterval: TimeInterval = 5.0
 let kLoadTimeout: TimeInterval = 10.0
 let kMaxLogoReloads = 15
+
+// ゾーンを保つ設定。値が無い時 (初期状態) は ON
+func keepZoneEnabled() -> Bool {
+    UserDefaults.standard.object(forKey: kKeepZoneKey) == nil || UserDefaults.standard.bool(forKey: kKeepZoneKey)
+}
 
 // MARK: - WKScriptMessageHandler proxy (retain cycle 防止)
 
@@ -26,11 +35,12 @@ class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
 class PreferencesWindowController: NSWindowController {
     var urlField: NSTextField!
     var timeoutField: NSTextField!
+    var keepZoneBox: NSButton!
     var onSave: ((String, TimeInterval) -> Void)?
 
     convenience init() {
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 460, height: 120),
+            contentRect: NSRect(x: 0, y: 0, width: 460, height: 150),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -45,21 +55,26 @@ class PreferencesWindowController: NSWindowController {
         guard let cv = window?.contentView else { return }
 
         let urlLabel = NSTextField(labelWithString: "Display URL:")
-        urlLabel.frame = NSRect(x: 16, y: 82, width: 90, height: 20)
+        urlLabel.frame = NSRect(x: 16, y: 112, width: 90, height: 20)
         cv.addSubview(urlLabel)
 
-        urlField = NSTextField(frame: NSRect(x: 110, y: 78, width: 330, height: 24))
+        urlField = NSTextField(frame: NSRect(x: 110, y: 108, width: 330, height: 24))
         urlField.stringValue = UserDefaults.standard.string(forKey: kURLKey) ?? kDefaultURL
         cv.addSubview(urlField)
 
         let toLabel = NSTextField(labelWithString: "Idle timeout (s):")
-        toLabel.frame = NSRect(x: 16, y: 52, width: 110, height: 20)
+        toLabel.frame = NSRect(x: 16, y: 82, width: 110, height: 20)
         cv.addSubview(toLabel)
 
         let savedTimeout = UserDefaults.standard.double(forKey: kTimeoutKey)
-        timeoutField = NSTextField(frame: NSRect(x: 130, y: 48, width: 80, height: 24))
+        timeoutField = NSTextField(frame: NSRect(x: 130, y: 78, width: 80, height: 24))
         timeoutField.stringValue = String(Int(savedTimeout > 0 ? savedTimeout : kDefaultTimeout))
         cv.addSubview(timeoutField)
+
+        keepZoneBox = NSButton(checkboxWithTitle: "Keep the zone when Roon Server drops it", target: nil, action: nil)
+        keepZoneBox.frame = NSRect(x: 16, y: 48, width: 424, height: 20)
+        keepZoneBox.state = keepZoneEnabled() ? .on : .off
+        cv.addSubview(keepZoneBox)
 
         let cancelBtn = NSButton(title: "Cancel", target: self, action: #selector(cancelAction))
         cancelBtn.frame = NSRect(x: 270, y: 12, width: 80, height: 24)
@@ -79,6 +94,7 @@ class PreferencesWindowController: NSWindowController {
         let secs = timeoutField.integerValue > 0 ? TimeInterval(timeoutField.integerValue) : kDefaultTimeout
         UserDefaults.standard.set(url, forKey: kURLKey)
         UserDefaults.standard.set(secs, forKey: kTimeoutKey)
+        UserDefaults.standard.set(keepZoneBox.state == .on, forKey: kKeepZoneKey)
         onSave?(url, secs)
         window?.close()
     }
@@ -113,24 +129,34 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScri
             DispatchQueue.main.async { self.resetActivityTimer() }
         } else if message.name == "roonZoneId", let zid = message.body as? String {
             saveIdentity(zid, forKey: kZoneIdKey)
+        } else if message.name == "roonNote", let text = message.body as? String {
+            note("[page] \(text)")
         } else if message.name == "roonDisplayKey", let key = message.body as? String {
             saveIdentity(key, forKey: kDisplayKeyKey)
         } else if message.name == "roonSocketFailed" {
-            print("[ws] connection refused before open")
+            note("[ws] connection refused before open")
             scheduleReload()
         } else if message.name == "roonLogo", let state = message.body as? String {
             handleLogo(state)
         }
     }
 
+    // ログイン項目として起動すると標準出力は捨てられるので、後から追えるように macOS のログへ出す
+    // (NSLog は中身が <private> に伏せられる)。読み方:
+    // log show --last 1h --predicate 'subsystem == "com.hogehoge.roon-display"'
+    private func note(_ text: String) {
+        os_log("%{public}@", log: kLog, type: .default, text)
+    }
+
     // Roon Server は起動直後に「曲なし」と答え、後から一時停止中の曲を読み込んでも知らせてこない。
     // つなぎ直すと曲が返るので、ロゴのままなら読み直す。本当に曲が無い時のために回数を限る
     private func handleLogo(_ state: String) {
         if state == "shown" {
+            note("[logo] track screen shown")
             logoReloads = 0
         } else if logoReloads < kMaxLogoReloads {
             logoReloads += 1
-            print("[logo] still on the logo, reload \(logoReloads)/\(kMaxLogoReloads)")
+            note("[logo] still on the logo, reload \(logoReloads)/\(kMaxLogoReloads)")
             webView.reload()
         }
     }
@@ -146,12 +172,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScri
     // MARK: WKNavigationDelegate
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        print("[nav] didFailProvisional: \(error)")
+        note("[nav] didFailProvisional: \(error)")
         scheduleRetry(after: error)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        print("[nav] didFail: \(error)")
+        note("[nav] didFail: \(error)")
         scheduleRetry(after: error)
     }
 
@@ -183,6 +209,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScri
         buildMenu()
         buildWindow()
         loadCurrentURL()
+        startDebugSnapshots()
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             if event.charactersIgnoringModifiers?.lowercased() == "f" &&
                event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty {
@@ -190,6 +217,43 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScri
                 return nil
             }
             return event
+        }
+    }
+
+    // 確認用 (普段は何もしない): defaults write com.hogehoge.roon-display roonDebugSnapshot <PNG のパス>
+    // を入れて起動すると、30 秒ごとにページの画像をそこへ書き出す。画面を直接見られない時に使う
+    private func startDebugSnapshots() {
+        guard let path = UserDefaults.standard.string(forKey: kDebugSnapshotKey), !path.isEmpty else { return }
+        note("[debug] snapshots to \(path)")
+        // 画像と一緒に、絵の層の状態 (不透明度・絵の有無・アニメーション) もログに出す
+        let stateJS = """
+        (function() {
+            function st(sel) {
+                var e = document.querySelector(sel); if (!e) return sel + ':none';
+                var c = getComputedStyle(e), bi = c.backgroundImage;
+                return sel + '{op=' + c.opacity + ',img=' + (bi && bi !== 'none' ? 'y' : 'n') + ',an=' + c.animationName + '/' + c.animationPlayState + ',cls=' + e.className + '}';
+            }
+            var nh = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden');
+            var anims = document.getAnimations ? document.getAnimations().map(function(a) {
+                var t = a.effect && a.effect.target;
+                return (a.animationName || a.transitionProperty || '?') + ':' + a.playState + '@' + Math.round(a.currentTime || 0) + (t ? '<' + (t.parentNode && t.parentNode.id || '') + '.' + t.className + '>' : '');
+            }).join(',') : 'n/a';
+            return 'hidden=' + (nh ? nh.get.call(document) : '?') + ' covered=' + document.documentElement.classList.contains('rd-covered') + ' '
+                + ['#uiParent', '#albumart .front', '#albumart .back', '#background-albumart .front', '#background-albumart .back', '#background-dimming', '#background-artistart .front', '#background-artistart .back'].map(st).join(' ')
+                + ' anims=[' + anims + ']';
+        })()
+        """
+        Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            let visible = self.window.occlusionState.contains(.visible)
+            self.webView.evaluateJavaScript(stateJS) { result, error in
+                self.note("[debug] window visible=\(visible) " + ((result as? String) ?? "js error: \(String(describing: error))"))
+            }
+            self.webView.takeSnapshot(with: nil) { image, _ in
+                guard let tiff = image?.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
+                      let png = rep.representation(using: .png, properties: [:]) else { return }
+                try? png.write(to: URL(fileURLWithPath: path), options: .atomic)
+            }
         }
     }
 
@@ -240,6 +304,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScri
         config.userContentController.add(WeakScriptMessageHandler(self), name: "roonDisplayKey")
         config.userContentController.add(WeakScriptMessageHandler(self), name: "roonSocketFailed")
         config.userContentController.add(WeakScriptMessageHandler(self), name: "roonLogo")
+        config.userContentController.add(WeakScriptMessageHandler(self), name: "roonNote")
 
         webView = WKWebView(frame: window.contentView!.bounds, configuration: config)
         webView.navigationDelegate = self
@@ -271,40 +336,56 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScri
         // console.log傍受で"display zone callback: <zone_id>"からdisplayZoneId確定
         let savedZoneId = UserDefaults.standard.string(forKey: kZoneIdKey) ?? ""
         let savedDisplayKey = UserDefaults.standard.string(forKey: kDisplayKeyKey) ?? ""
+        let keepZone = keepZoneEnabled() ? "true" : "false"
         let monitorJS = """
         (function() {
             const _WS = window.WebSocket;
             var displayZoneId = '\(savedZoneId)' || null;
             var savedDisplayKey = '\(savedDisplayKey)' || null;
+            var keepZone = \(keepZone);
+            var isTop = (window === window.top);
+
+            function post(name, body) {
+                try { window.webkit.messageHandlers[name].postMessage(body); } catch(e) {}
+            }
+            // ページが覚えているゾーン ("null" という文字列が入っていた版がある)
+            function pageZone() {
+                try {
+                    var z = localStorage.getItem('active_zone');
+                    return (z && z !== 'null') ? z : null;
+                } catch(e) { return null; }
+            }
 
             // Roon のページは画面の ID (zone_key) とゾーン (active_zone) を localStorage に持つ。
-            // これが消えると新しい画面として登録され、ゾーン未設定でロゴのまま止まるので、控えから戻す。
-            // ID が控えと同じなら触らない (Roon 側でゾーンを外した操作を尊重する)
-            if (window === window.top) {
+            // ID が消えると新しい画面として登録され、ゾーンが消えるとロゴのまま止まるので、控えから戻す。
+            // ゾーンは Roon Server の側から外されることもある (下の onZoneCleared)。
+            // 「ゾーンを保つ」が OFF の時は、ID ごと消えた時だけ戻す (Roon の設定で外した操作を尊重する)
+            if (isTop) {
                 try {
                     var key = localStorage.getItem('zone_key');
-                    if (!key || key !== savedDisplayKey) {
-                        if (!key && savedDisplayKey) { localStorage.setItem('zone_key', savedDisplayKey); }
-                        if (!localStorage.getItem('active_zone') && displayZoneId) {
-                            localStorage.setItem('active_zone', displayZoneId);
-                        }
+                    var lost = !key || key !== savedDisplayKey;
+                    if (!key && savedDisplayKey) { localStorage.setItem('zone_key', savedDisplayKey); }
+                    if (!pageZone() && displayZoneId && (keepZone || lost)) {
+                        localStorage.setItem('active_zone', displayZoneId);
+                        post('roonNote', 'zone ' + displayZoneId + ' restored at load');
                     }
                 } catch(e) {}
             }
             function saveDisplayKey() {
                 try {
                     var key = localStorage.getItem('zone_key');
-                    if (key) { window.webkit.messageHandlers.roonDisplayKey.postMessage(key); }
+                    if (key) { post('roonDisplayKey', key); }
                 } catch(e) {}
             }
             // "display zone callback" はゾーンが変わった時しか出ないので、読み込み後にも ID を控える
-            if (window === window.top) { setTimeout(saveDisplayKey, 3000); }
+            if (isTop) { setTimeout(saveDisplayKey, 3000); }
 
             // 窓が隠れている間 (ロック中を含む) は CSS のフェードが進まず、曲に切り替わってもロゴが残る。
-            // 隠れている間だけフェードを切る。document.hidden は上で上書きしているので元の値を読む
-            if (window === window.top) {
+            // ジャケットと背景は fadein のアニメーションが 0 で止まり、絵が入っていても見えないままになる。
+            // 隠れている間だけ transition と animation を切る。document.hidden は上で上書きしているので元の値を読む
+            if (isTop) {
                 var style = document.createElement('style');
-                style.textContent = 'html.rd-covered * { transition: none !important; }';
+                style.textContent = 'html.rd-covered * { transition: none !important; animation: none !important; }';
                 document.documentElement.appendChild(style);
                 var nativeHidden = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden');
                 var updateCovered = function() {
@@ -316,12 +397,72 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScri
                 }
             }
 
-            // つながっているのに曲の画面が 20 秒出なければアプリに知らせる
+            // Roon Server が今持っているゾーン (つないだ接続の購読から控える)
             var liveSocket = null;
+            var zonesPresent = {};
+            var zonesKnown = false;
+            function socketLive() { return !!(liveSocket && liveSocket.readyState === 1); }
+            function trackZones(text) {
+                var body = null;
+                try { body = JSON.parse(text.slice(text.indexOf('\\n\\n') + 2)); } catch(e) { return; }
+                if (!body) { return; }
+                var add = function(list) {
+                    if (!Array.isArray(list)) { return; }
+                    for (var i = 0; i < list.length; i++) {
+                        if (list[i] && list[i].zone_id) { zonesPresent[list[i].zone_id] = true; }
+                    }
+                };
+                if (Array.isArray(body.zones)) { zonesPresent = {}; zonesKnown = true; add(body.zones); }
+                add(body.zones_added);
+                add(body.zones_changed);
+                if (Array.isArray(body.zones_removed)) {
+                    for (var j = 0; j < body.zones_removed.length; j++) { delete zonesPresent[body.zones_removed[j]]; }
+                }
+            }
+
+            // Roon Server は画面のゾーンを外してくることがある (deactivate)。ページはそれを localStorage にも
+            // 書くので、以後は読み直してもアプリを起動し直してもロゴのままになる。「ゾーンを保つ」が ON なら、
+            // 控えのゾーンを戻して読み直す。ゾーンが Roon にまだ無い間 (Roon Server の起動直後や、ゾーンの
+            // 機器が落ちている間) は現れるまで待つ。ゾーンの有無が読めなかった時のために時間でも戻す。
+            // 外され続けた時に読み直しが止まらなくなるのを防ぐため、10 分に 6 回までに限る
+            var pendingSince = 0;
+            function onZoneCleared(how) {
+                if (!isTop || !keepZone || !displayZoneId || pendingSince) { return; }
+                pendingSince = Date.now();
+                post('roonNote', 'zone cleared by Roon Server (' + how + '), zone present: ' + !!zonesPresent[displayZoneId]);
+            }
+            function tryRestore() {
+                if (!pendingSince) { return; }
+                var waited = Date.now() - pendingSince;
+                if (waited < 2000) { return; }
+                if (pageZone()) { pendingSince = 0; return; }
+                if (!socketLive()) { return; }
+                if (!zonesPresent[displayZoneId] && waited < (zonesKnown ? 180000 : 30000)) { return; }
+                var now = Date.now();
+                var times = [];
+                try {
+                    times = JSON.parse(sessionStorage.getItem('rd_restores') || '[]')
+                        .filter(function(t) { return now - t < 600000; });
+                } catch(e) {}
+                if (times.length >= 6) { return; }
+                times.push(now);
+                try {
+                    sessionStorage.setItem('rd_restores', JSON.stringify(times));
+                    localStorage.setItem('active_zone', displayZoneId);
+                } catch(e) { return; }
+                pendingSince = 0;
+                post('roonNote', 'zone ' + displayZoneId + ' restored, reloading (' + times.length + ' in 10 min)');
+                location.reload();
+            }
+
+            // つながっているのに曲の画面が 20 秒出なければアプリに知らせる
             var logoSince = 0;
             function checkLogo() {
+                tryRestore();
                 var ui = document.getElementById('uiParent');
-                if (!ui || !liveSocket || liveSocket.readyState !== 1) { logoSince = 0; return; }
+                var zone = pageZone();
+                // ゾーンが未設定の間と、ゾーンが Roon に無い間のロゴは、読み直しても変わらないので数えない
+                if (!ui || !socketLive() || !zone || (zonesKnown && !zonesPresent[zone])) { logoSince = 0; return; }
                 var state = null;
                 // 隠れている間はフェードが進まず計算後の値は 0 のままなので、ページが指定した値を見る
                 if (parseFloat(ui.style.opacity) >= 0.5) {
@@ -332,17 +473,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScri
                     logoSince = Date.now();
                     state = 'logo';
                 }
-                if (state) { try { window.webkit.messageHandlers.roonLogo.postMessage(state); } catch(e) {} }
+                if (state) { post('roonLogo', state); }
             }
-            if (window === window.top) { setInterval(checkLogo, 2000); }
+            if (isTop) { setInterval(checkLogo, 2000); }
 
-            function ping() {
-                try { window.webkit.messageHandlers.roonActivity.postMessage('ping'); } catch(e) {}
-            }
+            function ping() { post('roonActivity', 'ping'); }
             function saveZoneId(zid) {
+                pendingSince = 0;
                 if (zid && zid !== displayZoneId) {
                     displayZoneId = zid;
-                    try { window.webkit.messageHandlers.roonZoneId.postMessage(zid); } catch(e) {}
+                    post('roonZoneId', zid);
                 }
             }
 
@@ -353,6 +493,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScri
                 var msg = Array.prototype.slice.call(arguments).join(' ');
                 var m = msg.match(/display zone callback:\\s*([0-9a-f]+)/);
                 if (m) { saveZoneId(m[1]); }
+                else if (msg.indexOf('display zone callback: null') === 0) { onZoneCleared('callback'); }
                 if (msg.indexOf('display zone callback:') === 0) { saveDisplayKey(); }
             };
 
@@ -361,6 +502,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScri
                     var match = !displayZoneId || text.indexOf(displayZoneId) >= 0;
                     if (match) { ping(); }
                 }
+                if (!isTop) { return; }
+                if (text.indexOf('"zones":') >= 0 || text.indexOf('"zones_added"') >= 0 ||
+                    text.indexOf('"zones_removed"') >= 0 || text.indexOf('"zones_changed"') >= 0) {
+                    trackZones(text);
+                }
+                if (text.indexOf('com.roonlabs.zonedisplay:1/deactivate') >= 0) { onZoneCleared('deactivate'); }
             }
             function handleData(data) {
                 if (typeof data === 'string') {
@@ -379,11 +526,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScri
                 // Roon Server は起動直後、ページは返すが WebSocket を断る。Roon のページは一度も
                 // 開けずに閉じた時は例外で止まり再接続しないので、アプリ側でページごと読み直す
                 var opened = false;
-                ws.addEventListener('open', function() { opened = true; liveSocket = ws; });
+                ws.addEventListener('open', function() {
+                    opened = true; liveSocket = ws; zonesPresent = {}; zonesKnown = false;
+                });
                 ws.addEventListener('close', function() {
-                    if (!opened) {
-                        try { window.webkit.messageHandlers.roonSocketFailed.postMessage('closed'); } catch(e) {}
-                    }
+                    if (ws === liveSocket) { zonesPresent = {}; zonesKnown = false; }
+                    if (!opened) { post('roonSocketFailed', 'closed'); }
                 });
                 return ws;
             }
@@ -485,7 +633,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScri
 
     @objc func openPreferences() {
         prefsController = PreferencesWindowController()
-        prefsController?.onSave = { [weak self] _, _ in self?.loadCurrentURL() }
+        prefsController?.onSave = { [weak self] _, _ in
+            guard let self = self else { return }
+            // 「ゾーンを保つ」は注入スクリプトに埋め込むので、入れ直してから読み込む
+            self.installUserScripts(on: self.webView.configuration.userContentController)
+            self.loadCurrentURL()
+        }
         prefsController?.showWindow(nil)
         prefsController?.window?.makeKeyAndOrderFront(nil)
     }
